@@ -37,6 +37,7 @@ import com.velocitypowered.proxy.connection.client.ConnectedPlayer;
 import com.velocitypowered.proxy.connection.client.HandshakeSessionHandler;
 import com.velocitypowered.proxy.connection.client.InitialLoginSessionHandler;
 import com.velocitypowered.proxy.connection.client.StatusSessionHandler;
+import com.velocitypowered.proxy.crypto.SessionKeyExchange;
 import com.velocitypowered.proxy.network.Connections;
 import com.velocitypowered.proxy.network.limiter.SimpleBytesPerSecondLimiter;
 import com.velocitypowered.proxy.protocol.MinecraftPacket;
@@ -465,8 +466,13 @@ public class MinecraftConnection extends ChannelInboundHandlerAdapter {
   public void setProtocolVersion(ProtocolVersion protocolVersion) {
     ensureInEventLoop();
 
-    boolean changed = this.protocolVersion != protocolVersion;
+    final boolean changed = this.protocolVersion != protocolVersion;
     this.protocolVersion = protocolVersion;
+    final MinecraftVarintFrameDecoder frameDecoder = this.channel.pipeline()
+        .get(MinecraftVarintFrameDecoder.class);
+    if (frameDecoder != null) {
+      frameDecoder.setProtocolVersion(protocolVersion);
+    }
     if (protocolVersion != ProtocolVersion.LEGACY) {
       this.channel.pipeline().get(MinecraftEncoder.class).setProtocolVersion(protocolVersion);
       this.channel.pipeline().get(MinecraftDecoder.class).setProtocolVersion(protocolVersion);
@@ -563,6 +569,12 @@ public class MinecraftConnection extends ChannelInboundHandlerAdapter {
     ensureOpen();
     ensureInEventLoop();
 
+    final MinecraftVarintFrameDecoder frameDecoder = channel.pipeline()
+        .get(MinecraftVarintFrameDecoder.class);
+    if (frameDecoder != null) {
+      frameDecoder.setCompressionEnabled(threshold != -1);
+    }
+
     if (threshold == -1) {
       final ChannelHandler removedDecoder = channel.pipeline().remove(COMPRESSION_DECODER);
       final ChannelHandler removedEncoder = channel.pipeline().remove(COMPRESSION_ENCODER);
@@ -618,8 +630,33 @@ public class MinecraftConnection extends ChannelInboundHandlerAdapter {
     SecretKey key = new SecretKeySpec(secret, "AES");
 
     VelocityCipherFactory factory = Natives.cipher.get();
-    VelocityCipher decryptionCipher = factory.forDecryption(key);
-    VelocityCipher encryptionCipher = factory.forEncryption(key);
+    // Minecraft 26.3 and older use the key as the IV, which is insecure but required.
+    VelocityCipher decryptionCipher = factory.forDecryptionInsecure(key);
+    VelocityCipher encryptionCipher = factory.forEncryptionInsecure(key);
+    channel.pipeline()
+        .addBefore(FRAME_DECODER, CIPHER_DECODER, new MinecraftCipherDecoder(decryptionCipher));
+    channel.pipeline()
+        .addBefore(FRAME_ENCODER, CIPHER_ENCODER, new MinecraftCipherEncoder(encryptionCipher));
+
+    channel.pipeline().fireUserEventTriggered(VelocityConnectionEvent.ENCRYPTION_ENABLED);
+  }
+
+  /**
+   * Enables 26.4+ encryption on the connection: a separate key and IV for each direction.
+   *
+   * @param keys the session keys from the key exchange
+   * @throws GeneralSecurityException if encryption can't be enabled
+   */
+  public void enableEncryption(SessionKeyExchange.SessionKeys keys)
+      throws GeneralSecurityException {
+    ensureOpen();
+    ensureInEventLoop();
+
+    VelocityCipherFactory factory = Natives.cipher.get();
+    VelocityCipher decryptionCipher =
+        factory.forDecryption(keys.clientToServer(), keys.clientToServerIv());
+    VelocityCipher encryptionCipher =
+        factory.forEncryption(keys.serverToClient(), keys.serverToClientIv());
     channel.pipeline()
         .addBefore(FRAME_DECODER, CIPHER_DECODER, new MinecraftCipherDecoder(decryptionCipher));
     channel.pipeline()
